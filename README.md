@@ -40,13 +40,14 @@ DSH 插件：在右侧侧栏（dsh-better-sidebar 的「技能管理」标签，
 ## 安装
 
 ```
-# 本地 link 安装（开发）
-dsh plugin --profile web add link:<path>/plugins/skills-manager
-# 或在 profile package.json dependencies 加 "dsh-skills-manager": "link:<path>"，
-# 且加入 dsh.profile.bundles，然后重装依赖重启 dsh
+# 方式A：GitHub 克隆后本地 link 安装（开发调试）
+git clone https://github.com/nauxxyg/dsh-skills-manager
+dsh plugin --profile web add link:<克隆路径>/dsh-skills-manager
 
-# 市场发布（npm）
-npm publish --access public
+# 方式B：npm 安装（发布到 registry 后）
+npm install dsh-skills-manager
+
+# 方式C：加进 profile package.json dependencies 再列入 dsh.profile.bundles，然后重装依赖重启 dsh
 ```
 
 前置：`git` 在 PATH（市场安装用）。
