@@ -17,11 +17,10 @@ function tt(key: string, values?: Record<string, string>) {
   if (values) for (const [name, value] of Object.entries(values)) text = text.replaceAll(`{${name}}`, String(value));
   return text;
 }
-/** Same detection as the host: non-CJK and long/dense text needs a zh summary. */
+/** Same rule as the host: every skill gets a concise zh summary. */
 function needsSummary(skill: any) {
-  const text = `${skill?.description ?? ""}${skill?.whenToUse ? `\n${skill.whenToUse}` : ""}`.trim();
-  if (text.length < 80) return false;
-  return !/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(text);
+  const name = skill?.name ?? "";
+  return typeof name === "string" && name !== "";
 }
 
 // ── styles (inline; the side-card shell provides the tab chrome) ──
@@ -37,6 +36,7 @@ const S: Record<string, React.CSSProperties> = {
   badge: { fontSize: 10, borderRadius: 4, padding: "1px 5px", background: "var(--dsw-alias-interactive-bg-hover, #f0f1f4)", color: "var(--dsw-alias-label-secondary, #5b6070)" },
   skillDesc: { fontSize: 12, color: "var(--dsw-alias-label-secondary, #5b6070)", margin: "4px 0 0" },
   summary: { fontSize: 12, margin: "4px 0 0", lineHeight: 1.5 },
+  summaryLabel: { fontSize: 10, fontWeight: 600, color: "var(--dsw-alias-label-secondary, #5b6070)", marginRight: 6 },
   summaryToggle: { fontSize: 10, cursor: "pointer", color: "var(--dsw-alias-label-tertiary, #8a8f9c)", userSelect: "none" },
   skillPath: { fontSize: 10, color: "var(--dsw-alias-label-tertiary, #8a8f9c)", margin: "4px 0 0", wordBreak: "break-all" },
   actions: { display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 },
@@ -72,7 +72,7 @@ function SkillRow({ skill, onChanged }: { skill: any; onChanged: () => void }) {
         {skill.deployed && <span style={S.badge}>{tt("list.deployed")}</span>}
         <span style={S.badge}>{skill.modelInvocable ? tt("list.modelOn") : tt("list.modelOff")}</span>
       </div>
-      {skill.summary && <p style={S.summary}>{skill.summary}</p>}
+      {skill.summary && <p style={S.summary}><span style={S.summaryLabel}>{tt("summary.label")}</span>{skill.summary}</p>}
       {skill.description && (
         skill.summary ? (
           <details style={{ margin: "2px 0 0" }}>
@@ -280,7 +280,7 @@ function MarketTab() {
       {items.map((it: any) => (
         <div style={S.marketItem} key={it.name}>
           <div style={S.skillHead}><span style={S.name}>{it.name}</span>{it.author && <span style={S.badge}>{it.author}</span>}</div>
-          {it.summary && <p style={S.summary}>{it.summary}</p>}
+          {it.summary && <p style={S.summary}><span style={S.summaryLabel}>{tt("summary.label")}</span>{it.summary}</p>}
           {it.description && (
             it.summary ? (
               <details style={{ margin: "2px 0 0" }}>

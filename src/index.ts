@@ -533,28 +533,30 @@ async function emptyTrash(opts) {
   return count;
 }
 
-// ── Chinese summaries (detect english+dense → batch LLM → cached) ──
+// ── Chinese summaries (all skills → concise ≤40-char zh summary → cached) ──
 const SUMMARY_FILE = ".dsh-skills-manager-summaries.json";
-const SUMMARY_MIN_CHARS = 80;
 const SUMMARY_BATCH_SIZE = 8;
 const SUMMARY_MAX_TOKENS = 2048;
 const SUMMARY_MAX_TOKENS_THINK = 8192;
 const SUMMARY_INPUT_TRUNCATE = 400;
+const SUMMARY_MAX_CHARS = 40;
+const SUMMARY_CACHE_FMT = 2;
 
 function summaryTextFor(item) {
   const desc = String(item.description ?? "").trim();
   const when = String(item.whenToUse ?? "").trim();
   return { desc, when, text: `${desc}${when ? `\nwhenToUse: ${when}` : ""}`.trim() };
 }
-function hasCjk(text) {
-  return /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(text);
-}
-/** English (or non-CJK) AND long/dense skill text → candidate for zh summary. */
+/** Every skill gets a concise zh summary (user preference: all skills, ≤40 chars). */
 function needsSummary(skill) {
-  const { text } = summaryTextFor(skill);
-  if (text.length < SUMMARY_MIN_CHARS) return false;
-  if (hasCjk(text)) return false;
-  return true;
+  const name = skill?.name ?? "";
+  return typeof name === "string" && name !== "";
+}
+function charCount(text) { return Array.from(text).length; }
+function cutToChars(text, max) {
+  const chars = Array.from(text);
+  if (chars.length <= max) return text;
+  return `${chars.slice(0, max - 1).join("")}…`;
 }
 function hashText(text) {
   let h = 5381;
@@ -579,11 +581,17 @@ function truncate(text, limit) {
   if (text.length <= limit) return text;
   return `${text.slice(0, limit)}…`;
 }
-function summarizePrompt(items) {
+function summarizePrompt(items, mode = "generate") {
+  if (mode === "shrink") {
+    const lines = items.map((it, i) => (
+      `${i + 1}. ${it.name}: ${truncate(String(it.description ?? ""), SUMMARY_INPUT_TRUNCATE)}`
+    )).join("\n");
+    return `以下中文技能总结都超过 ${SUMMARY_MAX_CHARS} 字。请为每条重写为一句不超过 ${SUMMARY_MAX_CHARS} 字（含标点）的中文总结，概括核心功能与典型触发时机。严格按 JSON 数组输出，每项形如 {"name":"技能名","summary":"中文总结"}，不要输出任何其他内容。\n\n${lines}`;
+  }
   const lines = items.map((it, i) => (
     `${i + 1}. name: ${it.name}\n   description: ${truncate(String(it.description ?? ""), SUMMARY_INPUT_TRUNCATE)}\n   whenToUse: ${truncate(String(it.whenToUse ?? ""), SUMMARY_INPUT_TRUNCATE)}`
   )).join("\n");
-  return `以下是 ${items.length} 个 DSH（DeepSeek Harness）技能的英文说明。请为每个技能用中文写一句不超过 40 字的概括，说明它的主要功能以及典型触发时机。严格按 JSON 数组输出，每项形如 {"name":"技能名","summary":"中文概括"}，不要输出任何其他内容。\n\n${lines}`;
+  return `以下是 ${items.length} 个 DSH（DeepSeek Harness）技能。请为每个技能写一句不超过 ${SUMMARY_MAX_CHARS} 字（含标点）的中文总结，概括它的核心功能与典型触发时机；用你自己的话精炼概括，不要逐句翻译原文。严格按 JSON 数组输出，每项形如 {"name":"技能名","summary":"中文总结"}，不要输出任何其他内容。\n\n${lines}`;
 }
 function parseSummaryBatch(text) {
   const m = /\[[\s\S]*\]/.exec(text);
@@ -652,10 +660,10 @@ async function pickLlmRoute(ctx, config, dshHome) {
   } catch { /* no providers */ }
   return undefined;
 }
-async function llmSummaryBatch(ctx, route, items, opts: { reasoning?: string; maxTokens?: number } = {}) {
+async function llmSummaryBatch(ctx, route, items, opts: { reasoning?: string; maxTokens?: number; mode?: "generate" | "shrink" } = {}) {
   const assembler = new BlockAssembler();
   const messages = [createUserMessage({
-    content: [{ type: "text", text: summarizePrompt(items) }],
+    content: [{ type: "text", text: summarizePrompt(items, opts.mode) }],
     source: { kind: "plugin", plugin: "dsh-skills-manager" },
   })];
   const options = {
@@ -689,6 +697,38 @@ async function llmSummaryBatch(ctx, route, items, opts: { reasoning?: string; ma
   if (parsed === null && finish?.kind === "max-tokens") throw new Error("模型输出在 token 上限处被截断且无法解析为摘要 JSON");
   return parsed;
 }
+/** Shrink any summary longer than SUMMARY_MAX_CHARS; hard-cap as final resort. */
+async function shortenSummaries(ctx, route, parsed) {
+  const base = typeof parsed === "object" && parsed !== null ? parsed : {};
+  const out: Record<string, string> = { ...base };
+  const tooLong = Object.entries(out).filter(([, s]) => typeof s === "string" && charCount(s) > SUMMARY_MAX_CHARS);
+  if (tooLong.length === 0) return out;
+  try {
+    for (let i = 0; i < tooLong.length; i += SUMMARY_BATCH_SIZE) {
+      const batch = tooLong.slice(i, i + SUMMARY_BATCH_SIZE).map(([name, summary]) => ({ name, description: `当前总结：${summary}` }));
+      let res;
+      try {
+        res = await llmSummaryBatch(ctx, route, batch, { reasoning: "off", mode: "shrink" });
+      } catch (err: any) {
+        if (err?.code === "UNSUPPORTED_REASONING_EFFORT") {
+          res = await llmSummaryBatch(ctx, route, batch, { reasoning: undefined, maxTokens: SUMMARY_MAX_TOKENS_THINK, mode: "shrink" });
+        } else {
+          throw err;
+        }
+      }
+      if (res !== null) {
+        for (const [name, summary] of tooLong) {
+          const s = res[name];
+          if (typeof s === "string" && s.trim() !== "") out[name] = s.trim();
+        }
+      }
+    }
+  } catch { /* keep the longer originals; the hard cap below still applies */ }
+  for (const [name, s] of Object.entries(out)) {
+    if (charCount(s) > SUMMARY_MAX_CHARS) out[name] = cutToChars(s, SUMMARY_MAX_CHARS);
+  }
+  return out;
+}
 /**
  * Generate (or reuse cached) Chinese summaries for `items`.
  * Cache key = `${scope}:${name}` (market names may collide with skill names).
@@ -701,7 +741,7 @@ async function generateSummaries(ctx, config, dshHome, items, scope = "skills") 
     const key = `${scope}:${it.name}`;
     const hash = hashText(summaryTextFor(it).text);
     const rec = cache[key];
-    if (rec && rec.hash === hash && typeof rec.summary === "string" && rec.summary !== "") summaries[it.name] = rec.summary;
+    if (rec && rec.fmt === SUMMARY_CACHE_FMT && rec.hash === hash && typeof rec.summary === "string" && rec.summary !== "") summaries[it.name] = rec.summary;
     else missing.push(it);
   }
   if (missing.length > 0) {
@@ -721,20 +761,21 @@ async function generateSummaries(ctx, config, dshHome, items, scope = "skills") 
       try {
         // Prefer the fastest/cheapest path: no reasoning. A model that cannot
         // turn thinking off falls back to its default with a larger budget.
-        parsed = await llmSummaryBatch(ctx, route, batch, { reasoning: "off" });
+        parsed = await llmSummaryBatch(ctx, route, batch, { reasoning: "off", mode: "generate" });
       } catch (err: any) {
         if (err?.code === "UNSUPPORTED_REASONING_EFFORT") {
-          parsed = await llmSummaryBatch(ctx, route, batch, { reasoning: undefined, maxTokens: SUMMARY_MAX_TOKENS_THINK });
+          parsed = await llmSummaryBatch(ctx, route, batch, { reasoning: undefined, maxTokens: SUMMARY_MAX_TOKENS_THINK, mode: "generate" });
         } else {
           throw new Error(`摘要生成失败（${route.provider}/${route.model}）：${String(err?.message ?? err)}`);
         }
       }
       if (parsed === null) throw new Error("模型输出无法解析为摘要 JSON");
+      parsed = await shortenSummaries(ctx, route, parsed);
       for (const it of batch) {
         const summary = parsed[it.name];
         if (typeof summary === "string" && summary !== "") {
           const key = `${scope}:${it.name}`;
-          cache[key] = { hash: hashText(summaryTextFor(it).text), summary, at: Date.now() };
+          cache[key] = { fmt: SUMMARY_CACHE_FMT, hash: hashText(summaryTextFor(it).text), summary, at: Date.now() };
           summaries[it.name] = summary;
         }
       }
@@ -1113,9 +1154,12 @@ export const __test = {
   loadMarketSources,
   saveMarketSources,
   defaultMarketSources,
-  hasCjk,
   needsSummary,
   hashText,
+  charCount,
+  cutToChars,
+  SUMMARY_MAX_CHARS,
+  SUMMARY_CACHE_FMT,
   summarizePrompt,
   parseSummaryBatch,
   pickLlmRoute,

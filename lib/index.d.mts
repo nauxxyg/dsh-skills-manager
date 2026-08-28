@@ -24,13 +24,14 @@ declare function listTrash(opts: any): Promise<any[]>;
 declare function restoreTrashEntry(root: any, entry: any): Promise<string>;
 declare function deleteTrashEntry(root: any, entry: any): Promise<string>;
 declare function emptyTrash(opts: any): Promise<number>;
-declare function hasCjk(text: any): boolean;
-/** English (or non-CJK) AND long/dense skill text → candidate for zh summary. */
+/** Every skill gets a concise zh summary (user preference: all skills, ≤40 chars). */
 declare function needsSummary(skill: any): boolean;
+declare function charCount(text: any): number;
+declare function cutToChars(text: any, max: any): any;
 declare function hashText(text: any): string;
 declare function loadSummaryCache(dshHome: any): Promise<any>;
 declare function saveSummaryCache(dshHome: any, cache: any): Promise<void>;
-declare function summarizePrompt(items: any): string;
+declare function summarizePrompt(items: any, mode?: string): string;
 declare function parseSummaryBatch(text: any): Record<string, string> | null;
 declare function pickLlmRoute(ctx: any, config: any, dshHome: any): Promise<{
   provider: any;
@@ -77,9 +78,12 @@ declare const __test: {
   loadMarketSources: typeof loadMarketSources;
   saveMarketSources: typeof saveMarketSources;
   defaultMarketSources: typeof defaultMarketSources;
-  hasCjk: typeof hasCjk;
   needsSummary: typeof needsSummary;
   hashText: typeof hashText;
+  charCount: typeof charCount;
+  cutToChars: typeof cutToChars;
+  SUMMARY_MAX_CHARS: number;
+  SUMMARY_CACHE_FMT: number;
   summarizePrompt: typeof summarizePrompt;
   parseSummaryBatch: typeof parseSummaryBatch;
   pickLlmRoute: typeof pickLlmRoute;

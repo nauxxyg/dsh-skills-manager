@@ -28,9 +28,12 @@ const {
   loadMarketSources,
   saveMarketSources,
   defaultMarketSources,
-  hasCjk,
   needsSummary,
   hashText,
+  charCount,
+  cutToChars,
+  SUMMARY_MAX_CHARS,
+  SUMMARY_CACHE_FMT,
   summarizePrompt,
   parseSummaryBatch,
   pickLlmRoute,
@@ -284,16 +287,26 @@ describe("toggleModelInvocable (file round-trip)", () => {
   });
 });
 
-describe("chinese summaries (detect → batch → cache)", () => {
-  it("detects english+dense skills and skips chinese / short ones", () => {
+describe("chinese summaries (every skill → ≤40-char zh summary → cache)", () => {
+  it("every skill with a name needs a summary (english, chinese, short — all)", () => {
     expect(needsSummary({ name: "a", description: "This is a very long English description for a skill. ".repeat(6) })).toBe(true);
-    expect(needsSummary({ name: "b", description: "这是一段很长的中文描述，用于测试技能摘要功能。".repeat(6) })).toBe(false);
-    expect(needsSummary({ name: "c", description: "short english" })).toBe(false);
-    expect(hasCjk("hello")).toBe(false);
-    expect(hasCjk("你好 world")).toBe(true);
+    expect(needsSummary({ name: "b", description: "这是一段很长的中文描述，同样需要总结。".repeat(6) })).toBe(true);
+    expect(needsSummary({ name: "c", description: "short english" })).toBe(true);
+    expect(needsSummary({ name: "", description: "x" })).toBe(false);
+    expect(needsSummary({ description: "x" })).toBe(false);
   });
 
-  it("builds a JSON-requesting prompt with every item name", () => {
+  it("counts and caps characters as the user asked (≤40, incl. punctuation)", () => {
+    expect(charCount("中文")).toBe(2);
+    expect(charCount("a🎉b")).toBe(3);
+    expect(charCount("一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十")).toBe(40);
+    expect(charCount("一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一")).toBe(41);
+    expect(cutToChars("一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一", SUMMARY_MAX_CHARS).length).toBe(SUMMARY_MAX_CHARS);
+    expect(cutToChars("短", SUMMARY_MAX_CHARS)).toBe("短");
+    expect(SUMMARY_MAX_CHARS).toBe(40);
+  });
+
+  it("builds a JSON-requesting prompt that asks for ≤40-char summaries, not translation", () => {
     const p = summarizePrompt([
       { name: "alpha", description: "d1", whenToUse: "w1" },
       { name: "beta", description: "d2", whenToUse: "" },
@@ -301,6 +314,8 @@ describe("chinese summaries (detect → batch → cache)", () => {
     expect(p).toContain("alpha");
     expect(p).toContain("beta");
     expect(p).toContain("JSON");
+    expect(p).toContain("40 字");
+    expect(p).toContain("不要逐句翻译");
   });
 
   it("parses a summary batch leniently", () => {
@@ -318,10 +333,15 @@ describe("chinese summaries (detect → batch → cache)", () => {
     expect(hashText("a")).not.toBe(hashText("b"));
     const cache = await loadSummaryCache(base);
     expect(Object.keys(cache)).toHaveLength(0);
-    cache["skills:x"] = { hash: hashText("d"), summary: "概括", at: 1 };
+    cache["skills:x"] = { fmt: SUMMARY_CACHE_FMT, hash: hashText("d"), summary: "概括", at: 1 };
     await saveSummaryCache(base, cache);
     const reloaded = await loadSummaryCache(base);
     expect(reloaded["skills:x"].summary).toBe("概括");
+    // pre-fmt entries (v0.2.0/0.2.1) must not be reused
+    cache["skills:old"] = { hash: hashText("e"), summary: "旧的翻译式摘要", at: 1 };
+    await saveSummaryCache(base, cache);
+    const reloaded2 = await loadSummaryCache(base);
+    expect(reloaded2["skills:old"].fmt === SUMMARY_CACHE_FMT).toBe(false);
   });
 
   it("picks a route: config wins, then session header, then settings default, then first provider", async () => {
