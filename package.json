@@ -1,7 +1,7 @@
 {
   "name": "dsh-skills-manager",
   "description": "DSH skills-manager: browse/search workspace skills, deploy/undeploy to agents, model-invocation toggle, uninstall with trash, GitHub skill market; rendered as a right-side sidebar tab.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "keywords": [
     "dsh",
     "dsh-plugin",

@@ -537,7 +537,8 @@ async function emptyTrash(opts) {
 const SUMMARY_FILE = ".dsh-skills-manager-summaries.json";
 const SUMMARY_MIN_CHARS = 80;
 const SUMMARY_BATCH_SIZE = 8;
-const SUMMARY_MAX_TOKENS = 512;
+const SUMMARY_MAX_TOKENS = 2048;
+const SUMMARY_MAX_TOKENS_THINK = 8192;
 const SUMMARY_INPUT_TRUNCATE = 400;
 
 function summaryTextFor(item) {
@@ -588,7 +589,18 @@ function parseSummaryBatch(text) {
   const m = /\[[\s\S]*\]/.exec(text);
   let parsed: any = null;
   if (m !== null) { try { parsed = JSON.parse(m[0]); } catch { /* fall through */ } }
-  if (!Array.isArray(parsed)) return null;
+  if (!Array.isArray(parsed)) {
+    // Truncated/partial output: scan string pairs in order instead of strict JSON.
+    const out2: Record<string, string> = {};
+    const pairRe = /"name"\s*:\s*"((?:\\.|[^"\\])*)"[\s\S]*?"summary"\s*:\s*"((?:\\.|[^"\\])*)"/g;
+    let pm;
+    while ((pm = pairRe.exec(text)) !== null) {
+      const name = pm[1].replace(/\\"/g, '"').trim();
+      const summary = pm[2].replace(/\\"/g, '"').trim();
+      if (name !== "" && summary !== "") out2[name] = summary;
+    }
+    return Object.keys(out2).length > 0 ? out2 : null;
+  }
   const out: Record<string, string> = {};
   for (const item of parsed) {
     if (typeof item === "object" && item !== null && typeof item.name === "string" && typeof item.summary === "string" && item.summary.trim() !== "") {
@@ -596,22 +608,6 @@ function parseSummaryBatch(text) {
     }
   }
   return Object.keys(out).length > 0 ? out : null;
-}
-function finishError(finish) {
-  switch (finish?.kind) {
-    case "error":
-    case "aborted": {
-      const error: any = new Error(finish.failure?.message ?? "llm stream failed");
-      error.code = finish.failure?.code;
-      return error;
-    }
-    case "max-tokens": {
-      const error: any = new Error("summarization truncated at the token cap");
-      error.code = "MAX_TOKENS";
-      return error;
-    }
-    default: return undefined;
-  }
 }
 async function readDefaultModelRoute(dshHome) {
   // the app persists its default route as `<dshHome>/settings.yaml -> agent-default-model`
@@ -656,7 +652,7 @@ async function pickLlmRoute(ctx, config, dshHome) {
   } catch { /* no providers */ }
   return undefined;
 }
-async function llmSummaryBatch(ctx, route, items) {
+async function llmSummaryBatch(ctx, route, items, opts: { reasoning?: string; maxTokens?: number } = {}) {
   const assembler = new BlockAssembler();
   const messages = [createUserMessage({
     content: [{ type: "text", text: summarizePrompt(items) }],
@@ -667,20 +663,31 @@ async function llmSummaryBatch(ctx, route, items) {
     model: route.model,
     messages,
     system: "你是技能文档翻译助手。输出必须严格符合用户要求的 JSON 数组，不要输出任何其他文字。",
-    maxTokens: SUMMARY_MAX_TOKENS,
+    maxTokens: opts.maxTokens ?? SUMMARY_MAX_TOKENS,
+    ...(opts.reasoning === undefined ? {} : { reasoningEffort: opts.reasoning }),
     purpose: "skills-summary",
   };
   for await (const chunk of ctx.llm.stream(options)) assembler.push(chunk);
-  const terminal = finishError(assembler.finish);
-  if (terminal !== undefined) throw terminal;
+  const finish = assembler.finish;
+  if (finish?.kind === "error" || finish?.kind === "aborted") {
+    const error: any = new Error(finish.failure?.message ?? "llm stream failed");
+    error.code = finish.failure?.code;
+    throw error;
+  }
   const blocks = assembler.blocks();
   const text = blocks
     .filter((b) => b.type === "text")
     .map((b) => b.text)
     .join(" ")
     .trim();
-  if (text === "") throw new Error("model produced no text");
-  return parseSummaryBatch(text);
+  if (text === "") {
+    if (finish?.kind === "max-tokens") throw new Error("模型输出在 token 上限处被截断且未产生任何内容");
+    throw new Error("model produced no text");
+  }
+  // max-tokens: keep whatever was already produced — a partial batch beats none.
+  const parsed = parseSummaryBatch(text);
+  if (parsed === null && finish?.kind === "max-tokens") throw new Error("模型输出在 token 上限处被截断且无法解析为摘要 JSON");
+  return parsed;
 }
 /**
  * Generate (or reuse cached) Chinese summaries for `items`.
@@ -712,9 +719,15 @@ async function generateSummaries(ctx, config, dshHome, items, scope = "skills") 
       const batch = missing.slice(i, i + SUMMARY_BATCH_SIZE);
       let parsed;
       try {
-        parsed = await llmSummaryBatch(ctx, route, batch);
+        // Prefer the fastest/cheapest path: no reasoning. A model that cannot
+        // turn thinking off falls back to its default with a larger budget.
+        parsed = await llmSummaryBatch(ctx, route, batch, { reasoning: "off" });
       } catch (err: any) {
-        throw new Error(`摘要生成失败（${route.provider}/${route.model}）：${String(err?.message ?? err)}`);
+        if (err?.code === "UNSUPPORTED_REASONING_EFFORT") {
+          parsed = await llmSummaryBatch(ctx, route, batch, { reasoning: undefined, maxTokens: SUMMARY_MAX_TOKENS_THINK });
+        } else {
+          throw new Error(`摘要生成失败（${route.provider}/${route.model}）：${String(err?.message ?? err)}`);
+        }
       }
       if (parsed === null) throw new Error("模型输出无法解析为摘要 JSON");
       for (const it of batch) {

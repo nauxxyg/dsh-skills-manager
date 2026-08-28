@@ -307,6 +307,9 @@ describe("chinese summaries (detect → batch → cache)", () => {
     expect(parseSummaryBatch('extra text [{"name":"alpha","summary":"用于A"}] tail')).toEqual({ alpha: "用于A" });
     expect(parseSummaryBatch("no json here")).toBeNull();
     expect(parseSummaryBatch('[{"name":"alpha","summary":""}]')).toBeNull();
+    // truncated output: strict JSON fails, pair-scan salvage works
+    expect(parseSummaryBatch('[{"name":"alpha","summary":"用于A"},{"name":"bet')).toEqual({ alpha: "用于A" });
+    expect(parseSummaryBatch('no json here')).toBeNull();
   });
 
   it("hashes stably and caches round-trip", async () => {
