@@ -22,6 +22,6 @@ export default defineConfig({
   sourcemap: true,
   deps: {
     // Keep React and react-dom external so the client reuses the host's copies.
-    neverBundle: [/^react$/, /^react\//, /^react-dom$/, /^react-dom\//, /^yaml$/],
+    neverBundle: [/^react$/, /^react\//, /^react-dom$/, /^react-dom\//, /^yaml$/, /^@deepseek-ai\/dsh-llm$/],
   },
 });

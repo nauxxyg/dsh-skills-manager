@@ -28,6 +28,14 @@ const {
   loadMarketSources,
   saveMarketSources,
   defaultMarketSources,
+  hasCjk,
+  needsSummary,
+  hashText,
+  summarizePrompt,
+  parseSummaryBatch,
+  pickLlmRoute,
+  loadSummaryCache,
+  saveSummaryCache,
 } = __test;
 
 const dirs: string[] = [];
@@ -273,6 +281,70 @@ describe("toggleModelInvocable (file round-trip)", () => {
     await toggleModelInvocable(file);
     const back = await readFile(file, "utf8");
     expect(parseSkillFrontmatter(back)?.modelInvocable).toBe(false);
+  });
+});
+
+describe("chinese summaries (detect → batch → cache)", () => {
+  it("detects english+dense skills and skips chinese / short ones", () => {
+    expect(needsSummary({ name: "a", description: "This is a very long English description for a skill. ".repeat(6) })).toBe(true);
+    expect(needsSummary({ name: "b", description: "这是一段很长的中文描述，用于测试技能摘要功能。".repeat(6) })).toBe(false);
+    expect(needsSummary({ name: "c", description: "short english" })).toBe(false);
+    expect(hasCjk("hello")).toBe(false);
+    expect(hasCjk("你好 world")).toBe(true);
+  });
+
+  it("builds a JSON-requesting prompt with every item name", () => {
+    const p = summarizePrompt([
+      { name: "alpha", description: "d1", whenToUse: "w1" },
+      { name: "beta", description: "d2", whenToUse: "" },
+    ]);
+    expect(p).toContain("alpha");
+    expect(p).toContain("beta");
+    expect(p).toContain("JSON");
+  });
+
+  it("parses a summary batch leniently", () => {
+    expect(parseSummaryBatch('extra text [{"name":"alpha","summary":"用于A"}] tail')).toEqual({ alpha: "用于A" });
+    expect(parseSummaryBatch("no json here")).toBeNull();
+    expect(parseSummaryBatch('[{"name":"alpha","summary":""}]')).toBeNull();
+  });
+
+  it("hashes stably and caches round-trip", async () => {
+    const base = await tmp();
+    expect(hashText("same")).toBe(hashText("same"));
+    expect(hashText("a")).not.toBe(hashText("b"));
+    const cache = await loadSummaryCache(base);
+    expect(Object.keys(cache)).toHaveLength(0);
+    cache["skills:x"] = { hash: hashText("d"), summary: "概括", at: 1 };
+    await saveSummaryCache(base, cache);
+    const reloaded = await loadSummaryCache(base);
+    expect(reloaded["skills:x"].summary).toBe("概括");
+  });
+
+  it("picks a route: config wins, then session header, then settings default, then first provider", async () => {
+    const config = { summaryProvider: "p-cfg", summaryModel: "m-cfg" };
+    expect(await pickLlmRoute({}, config, (await tmp()))).toEqual({ provider: "p-cfg", model: "m-cfg" });
+
+    const fakeLlm = {
+      listProviders: () => [{ id: "deepseek-ai" }],
+      listModels: () => [{ id: "deepseek-chat" }],
+    };
+    // no settings file -> provider fallback
+    expect((await pickLlmRoute({ llm: fakeLlm, sessions: undefined }, {}, await tmp()))).toEqual({ provider: "deepseek-ai", model: "deepseek-chat" });
+
+    // settings default wins over provider fallback
+    const base = await tmp();
+    await writeFile(join(base, "settings.yaml"), "agent-default-model:\n  provider: a\n  model: deepseek-v4-pro-0813\n", "utf8");
+    expect((await pickLlmRoute({ llm: fakeLlm, sessions: undefined }, {}, base))).toEqual({ provider: "a", model: "deepseek-v4-pro-0813" });
+
+    // session route still wins over settings
+    const ctx = {
+      llm: fakeLlm,
+      sessions: {
+        list: () => [{ requestHeader: () => ({ config: { provider: "sp", model: "sm" } }) }],
+      },
+    };
+    expect((await pickLlmRoute(ctx, {}, base))).toEqual({ provider: "sp", model: "sm" });
   });
 });
 

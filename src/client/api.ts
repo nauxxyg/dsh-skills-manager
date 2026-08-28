@@ -10,6 +10,7 @@ export const API = {
   marketSources: "/api/dsh-skills-manager/market/sources",
   marketList: "/api/dsh-skills-manager/market/list",
   marketInstall: "/api/dsh-skills-manager/market/install",
+  summaryRefresh: "/api/dsh-skills-manager/summary/refresh",
 };
 
 export class ApiError extends Error {}
@@ -76,5 +77,8 @@ export const skillsApi = {
   },
   marketInstall(item) {
     return request(API.marketInstall, { method: "POST", body: { name: item.name, url: item.url } });
+  },
+  summaryRefresh(payload) {
+    return request(API.summaryRefresh, { method: "POST", body: payload ?? {} }, 60000);
   },
 };

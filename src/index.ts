@@ -24,6 +24,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomBytes } from "node:crypto";
 import { parse as parseYaml } from "yaml";
+import { BlockAssembler, createUserMessage } from "@deepseek-ai/dsh-llm";
 
 const execFileAsync = promisify(execFile);
 
@@ -532,6 +533,204 @@ async function emptyTrash(opts) {
   return count;
 }
 
+// ── Chinese summaries (detect english+dense → batch LLM → cached) ──
+const SUMMARY_FILE = ".dsh-skills-manager-summaries.json";
+const SUMMARY_MIN_CHARS = 80;
+const SUMMARY_BATCH_SIZE = 8;
+const SUMMARY_MAX_TOKENS = 512;
+const SUMMARY_INPUT_TRUNCATE = 400;
+
+function summaryTextFor(item) {
+  const desc = String(item.description ?? "").trim();
+  const when = String(item.whenToUse ?? "").trim();
+  return { desc, when, text: `${desc}${when ? `\nwhenToUse: ${when}` : ""}`.trim() };
+}
+function hasCjk(text) {
+  return /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(text);
+}
+/** English (or non-CJK) AND long/dense skill text → candidate for zh summary. */
+function needsSummary(skill) {
+  const { text } = summaryTextFor(skill);
+  if (text.length < SUMMARY_MIN_CHARS) return false;
+  if (hasCjk(text)) return false;
+  return true;
+}
+function hashText(text) {
+  let h = 5381;
+  for (let i = 0; i < text.length; i += 1) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+  return String(h >>> 0);
+}
+async function loadSummaryCache(dshHome) {
+  try {
+    const raw = JSON.parse(await readFile(join(dshHome, SUMMARY_FILE), "utf8"));
+    if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) return raw;
+  } catch { /* absent or unreadable */ }
+  return {};
+}
+async function saveSummaryCache(dshHome, cache) {
+  const file = join(dshHome, SUMMARY_FILE);
+  await mkdir(dshHome, { recursive: true });
+  const tmp = `${file}.tmp-${randomBytes(4).toString("hex")}`;
+  await writeFile(tmp, JSON.stringify(cache, null, 2), "utf8");
+  await rename(tmp, file);
+}
+function truncate(text, limit) {
+  if (text.length <= limit) return text;
+  return `${text.slice(0, limit)}…`;
+}
+function summarizePrompt(items) {
+  const lines = items.map((it, i) => (
+    `${i + 1}. name: ${it.name}\n   description: ${truncate(String(it.description ?? ""), SUMMARY_INPUT_TRUNCATE)}\n   whenToUse: ${truncate(String(it.whenToUse ?? ""), SUMMARY_INPUT_TRUNCATE)}`
+  )).join("\n");
+  return `以下是 ${items.length} 个 DSH（DeepSeek Harness）技能的英文说明。请为每个技能用中文写一句不超过 40 字的概括，说明它的主要功能以及典型触发时机。严格按 JSON 数组输出，每项形如 {"name":"技能名","summary":"中文概括"}，不要输出任何其他内容。\n\n${lines}`;
+}
+function parseSummaryBatch(text) {
+  const m = /\[[\s\S]*\]/.exec(text);
+  let parsed: any = null;
+  if (m !== null) { try { parsed = JSON.parse(m[0]); } catch { /* fall through */ } }
+  if (!Array.isArray(parsed)) return null;
+  const out: Record<string, string> = {};
+  for (const item of parsed) {
+    if (typeof item === "object" && item !== null && typeof item.name === "string" && typeof item.summary === "string" && item.summary.trim() !== "") {
+      out[item.name] = item.summary.trim();
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+function finishError(finish) {
+  switch (finish?.kind) {
+    case "error":
+    case "aborted": {
+      const error: any = new Error(finish.failure?.message ?? "llm stream failed");
+      error.code = finish.failure?.code;
+      return error;
+    }
+    case "max-tokens": {
+      const error: any = new Error("summarization truncated at the token cap");
+      error.code = "MAX_TOKENS";
+      return error;
+    }
+    default: return undefined;
+  }
+}
+async function readDefaultModelRoute(dshHome) {
+  // the app persists its default route as `<dshHome>/settings.yaml -> agent-default-model`
+  try {
+    const raw = await readFile(join(dshHome, "settings.yaml"), "utf8");
+    const data = parseYaml(raw);
+    const d = data?.["agent-default-model"];
+    if (d && typeof d.provider === "string" && d.provider !== "" && typeof d.model === "string" && d.model !== "") {
+      return { provider: d.provider, model: d.model };
+    }
+  } catch { /* absent or malformed */ }
+  return undefined;
+}
+async function pickLlmRoute(ctx, config, dshHome) {
+  if (config?.summaryProvider !== undefined && config?.summaryProvider !== "" && config?.summaryModel !== undefined && config?.summaryModel !== "") {
+    return { provider: config.summaryProvider, model: config.summaryModel };
+  }
+  const llm = ctx.llm;
+  if (llm === undefined) return undefined;
+  // 1) the currently-routed model of an active session
+  try {
+    const sessions = typeof ctx.sessions?.list === "function" ? ctx.sessions.list() : [];
+    for (const s of sessions) {
+      const cfg = s?.requestHeader?.()?.config;
+      if (cfg && typeof cfg.provider === "string" && cfg.provider !== "" && typeof cfg.model === "string" && cfg.model !== "") {
+        return { provider: cfg.provider, model: cfg.model };
+      }
+    }
+  } catch { /* fall through */ }
+  // 2) the application's own default route (settings.yaml)
+  const fromSettings = await readDefaultModelRoute(dshHome);
+  if (fromSettings !== undefined) return fromSettings;
+  // 3) first provider + model pair
+  try {
+    for (const p of llm.listProviders() ?? []) {
+      try {
+        const models = await llm.listModels(p.id) ?? [];
+        const m = models.find((x) => x && typeof x.id === "string" && x.id !== "") ?? models[0];
+        if (m && typeof m.id === "string" && m.id !== "") return { provider: p.id, model: m.id };
+      } catch { /* try next provider */ }
+    }
+  } catch { /* no providers */ }
+  return undefined;
+}
+async function llmSummaryBatch(ctx, route, items) {
+  const assembler = new BlockAssembler();
+  const messages = [createUserMessage({
+    content: [{ type: "text", text: summarizePrompt(items) }],
+    source: { kind: "plugin", plugin: "dsh-skills-manager" },
+  })];
+  const options = {
+    provider: route.provider,
+    model: route.model,
+    messages,
+    system: "你是技能文档翻译助手。输出必须严格符合用户要求的 JSON 数组，不要输出任何其他文字。",
+    maxTokens: SUMMARY_MAX_TOKENS,
+    purpose: "skills-summary",
+  };
+  for await (const chunk of ctx.llm.stream(options)) assembler.push(chunk);
+  const terminal = finishError(assembler.finish);
+  if (terminal !== undefined) throw terminal;
+  const blocks = assembler.blocks();
+  const text = blocks
+    .filter((b) => b.type === "text")
+    .map((b) => b.text)
+    .join(" ")
+    .trim();
+  if (text === "") throw new Error("model produced no text");
+  return parseSummaryBatch(text);
+}
+/**
+ * Generate (or reuse cached) Chinese summaries for `items`.
+ * Cache key = `${scope}:${name}` (market names may collide with skill names).
+ */
+async function generateSummaries(ctx, config, dshHome, items, scope = "skills") {
+  const cache = await loadSummaryCache(dshHome);
+  const summaries: Record<string, string> = {};
+  const missing: any[] = [];
+  for (const it of items) {
+    const key = `${scope}:${it.name}`;
+    const hash = hashText(summaryTextFor(it).text);
+    const rec = cache[key];
+    if (rec && rec.hash === hash && typeof rec.summary === "string" && rec.summary !== "") summaries[it.name] = rec.summary;
+    else missing.push(it);
+  }
+  if (missing.length > 0) {
+    const route = await pickLlmRoute(ctx, config, dshHome);
+    if (route === undefined) {
+      let diagnostics = "unknown";
+      try {
+        const llm = ctx.llm;
+        const providers = llm && typeof llm.listProviders === "function" ? llm.listProviders() : undefined;
+        diagnostics = `llm=${llm === undefined ? "absent" : "present"}, providers=${Array.isArray(providers) ? providers.length : "n/a"}`;
+      } catch (err) { diagnostics = `diagnostic error: ${String(err)}`; }
+      throw new Error(`LLM 服务不可用：${diagnostics}（可在插件配置中设置 summaryProvider/summaryModel）`);
+    }
+    for (let i = 0; i < missing.length; i += SUMMARY_BATCH_SIZE) {
+      const batch = missing.slice(i, i + SUMMARY_BATCH_SIZE);
+      let parsed;
+      try {
+        parsed = await llmSummaryBatch(ctx, route, batch);
+      } catch (err: any) {
+        throw new Error(`摘要生成失败（${route.provider}/${route.model}）：${String(err?.message ?? err)}`);
+      }
+      if (parsed === null) throw new Error("模型输出无法解析为摘要 JSON");
+      for (const it of batch) {
+        const summary = parsed[it.name];
+        if (typeof summary === "string" && summary !== "") {
+          const key = `${scope}:${it.name}`;
+          cache[key] = { hash: hashText(summaryTextFor(it).text), summary, at: Date.now() };
+          summaries[it.name] = summary;
+        }
+      }
+    }
+    await saveSummaryCache(dshHome, cache);
+  }
+  return summaries;
+}
+
 // ── http helpers + trust fence ──
 function isIPv4Loopback(v4) {
   const p = v4.split(".");
@@ -580,7 +779,7 @@ function writeJson(res, status, body) {
 
 // ── plugin ──
 export const name = "skills-manager";
-export const inject = ["webServer", "skills", "sessions"];
+export const inject = ["webServer", "skills", "sessions", "llm"];
 
 export function apply(ctx: any, config: any = {}) {
   if (config?.enabled === false) return;
@@ -757,6 +956,27 @@ export function apply(ctx: any, config: any = {}) {
         writeJson(res, 500, { error: String(error), ok: false });
       }
     }},
+    { kind: "exact", path: "/api/dsh-skills-manager/summary/refresh", handler: async (req, res) => {
+      if (!guard(req, res, "POST")) return;
+      try {
+        const body = await readJsonBody(req);
+        const scope = body?.scope === "market" ? "market" : "skills";
+        let items: any[] = [];
+        if (scope === "market") {
+          if (!body || !Array.isArray(body.items)) { writeJson(res, 400, { error: "market scope requires { items: [...] }" }); return; }
+          items = body.items
+            .map((it) => ({ name: String(it?.name ?? ""), description: String(it?.description ?? ""), whenToUse: String(it?.whenToUse ?? "") }))
+            .filter((it) => it.name !== "" && needsSummary(it));
+        } else {
+          const { skills } = await collectSkills(collectOpts(process.cwd()));
+          items = skills
+            .filter((s) => needsSummary(s))
+            .map((s) => ({ name: s.name, description: s.description, whenToUse: s.whenToUse }));
+        }
+        const summaries = await generateSummaries(ctx, config, dshHome, items, scope);
+        writeJson(res, 200, { ok: true, generated: Object.keys(summaries).length, summaries });
+      } catch (error) { ctx.logger.warn(error); writeJson(res, 500, { error: String(error) }); }
+    }},
     { kind: "exact", path: "/api/dsh-skills-manager/health", handler: async (req, res) => {
       if (!guard(req, res, "GET")) return;
       try {
@@ -855,6 +1075,7 @@ export const ROUTES = [
   "/api/dsh-skills-manager/market/sources",
   "/api/dsh-skills-manager/market/list",
   "/api/dsh-skills-manager/market/install",
+  "/api/dsh-skills-manager/summary/refresh",
   "/api/dsh-skills-manager/health",
 ];
 
@@ -879,4 +1100,12 @@ export const __test = {
   loadMarketSources,
   saveMarketSources,
   defaultMarketSources,
+  hasCjk,
+  needsSummary,
+  hashText,
+  summarizePrompt,
+  parseSummaryBatch,
+  pickLlmRoute,
+  loadSummaryCache,
+  saveSummaryCache,
 };

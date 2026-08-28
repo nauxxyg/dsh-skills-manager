@@ -11,6 +11,7 @@ DSH 插件：在右侧侧栏（dsh-better-sidebar 的「技能管理」标签，
 - **模型可调用开关**：修改 `SKILL.md` 前言的 `disable-model-invocation`（外科手术式单行编辑，其余前言行、注释、块标量逐字节保留）。
 - **卸载 + 回收站**：卸载 = 移入 `<原位置>/.trash/<时间戳>-<名字>`，可恢复（原位置原名，同名冲突自动 `<name>-restored`）、单项永久删除、一键清空。
 - **市场**：按 GitHub 目录列举技能（Anthropic 官方 + Vercel 社区），带描述（GitHub contents API 抓取，30 分钟缓存），`git clone --depth 1` 安装；支持 `repo#subpath` 形式；所有网络请求带超时。
+- **中文摘要**（自动）：检测"英文且描述冗长"的技能/市场条目，用 DSH 自身的 LLM（`ctx.llm`，路由优先级：`summaryProvider/summaryModel` 配置 → 活动会话路由 → 应用默认路由 `settings.yaml` 的 `agent-default-model` → 首个 provider）批量生成 ≤40 字中文摘要（功能+触发时机），8 条/批、输入截断 400 字符；缓存于 `<dshHome>/.dsh-skills-manager-summaries.json`（内容哈希变化自动重新生成）；原文保留在「查看原文」折叠块；无可用模型/调用失败时回退原文并显示错误（含 provider/model 与原因）。
 
 ## 与 DSH 运行时的对齐（重要）
 

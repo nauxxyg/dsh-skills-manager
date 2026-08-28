@@ -17,6 +17,12 @@ function tt(key: string, values?: Record<string, string>) {
   if (values) for (const [name, value] of Object.entries(values)) text = text.replaceAll(`{${name}}`, String(value));
   return text;
 }
+/** Same detection as the host: non-CJK and long/dense text needs a zh summary. */
+function needsSummary(skill: any) {
+  const text = `${skill?.description ?? ""}${skill?.whenToUse ? `\n${skill.whenToUse}` : ""}`.trim();
+  if (text.length < 80) return false;
+  return !/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(text);
+}
 
 // ── styles (inline; the side-card shell provides the tab chrome) ──
 const S: Record<string, React.CSSProperties> = {
@@ -30,6 +36,8 @@ const S: Record<string, React.CSSProperties> = {
   name: { fontWeight: 600, fontSize: 13 },
   badge: { fontSize: 10, borderRadius: 4, padding: "1px 5px", background: "var(--dsw-alias-interactive-bg-hover, #f0f1f4)", color: "var(--dsw-alias-label-secondary, #5b6070)" },
   skillDesc: { fontSize: 12, color: "var(--dsw-alias-label-secondary, #5b6070)", margin: "4px 0 0" },
+  summary: { fontSize: 12, margin: "4px 0 0", lineHeight: 1.5 },
+  summaryToggle: { fontSize: 10, cursor: "pointer", color: "var(--dsw-alias-label-tertiary, #8a8f9c)", userSelect: "none" },
   skillPath: { fontSize: 10, color: "var(--dsw-alias-label-tertiary, #8a8f9c)", margin: "4px 0 0", wordBreak: "break-all" },
   actions: { display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 },
   action: { fontSize: 11, border: "1px solid var(--dsw-alias-border-l1, #d7dae0)", borderRadius: 6, padding: "3px 8px", cursor: "pointer", background: "transparent" },
@@ -64,8 +72,18 @@ function SkillRow({ skill, onChanged }: { skill: any; onChanged: () => void }) {
         {skill.deployed && <span style={S.badge}>{tt("list.deployed")}</span>}
         <span style={S.badge}>{skill.modelInvocable ? tt("list.modelOn") : tt("list.modelOff")}</span>
       </div>
-      <p style={S.skillDesc}>{skill.description}</p>
-      {skill.whenToUse && <p style={S.skillDesc}>{tt("list.when", { when: skill.whenToUse })}</p>}
+      {skill.summary && <p style={S.summary}>{skill.summary}</p>}
+      {skill.description && (
+        skill.summary ? (
+          <details style={{ margin: "2px 0 0" }}>
+            <summary style={S.summaryToggle}>{tt("summary.original")}</summary>
+            <p style={S.skillDesc}>{skill.description}</p>
+          </details>
+        ) : (
+          <p style={S.skillDesc}>{skill.description}</p>
+        )
+      )}
+      {skill.whenToUse && !skill.summary && <p style={S.skillDesc}>{tt("list.when", { when: skill.whenToUse })}</p>}
       {skill.path && <p style={S.skillPath}>{tt("list.path", { path: skill.path })}</p>}
       <div style={S.actions}>
         <button style={S.action} disabled={busy} onClick={() => run(() => skillsApi.toggleAgent(skill.name))}>
@@ -94,20 +112,43 @@ function SkillsTab({ cwd }: { cwd?: string }) {
   const [error, setError] = React.useState<any>(undefined);
   const [query, setQuery] = React.useState("");
   const [tick, setTick] = React.useState(0);
+  const [sumStatus, setSumStatus] = React.useState<any>(undefined);
   const load = async () => {
     try { setPayload(await skillsApi.list(cwd)); setError(undefined); }
     catch (err: any) { setError(err?.message ?? String(err)); }
   };
   React.useEffect(() => { load(); return undefined; }, [tick, cwd]);
+  const refreshSummaries = async () => {
+    const all: any[] = (payload?.groups ?? []).flatMap((g: any) => g.skills);
+    const missing = all.filter((s: any) => needsSummary(s) && !s.summary);
+    if (missing.length === 0) return;
+    setSumStatus({ text: tt("summary.generating"), busy: true });
+    try {
+      const r = await skillsApi.summaryRefresh({});
+      const map = r?.summaries ?? {};
+      setPayload((prev: any) => ({
+        ...prev,
+        groups: (prev?.groups ?? []).map((g: any) => ({
+          ...g,
+          skills: g.skills.map((s: any) => (map[s.name] ? { ...s, summary: map[s.name] } : s)),
+        })),
+      }));
+      setSumStatus(undefined);
+    } catch (err: any) {
+      setSumStatus({ text: tt("summary.failed", { error: err?.message ?? String(err) }), busy: false });
+    }
+  };
+  React.useEffect(() => { void refreshSummaries(); return undefined; }, [payload?.groups]);
   if (error && !payload) return <div style={S.status}>{tt("list.loadFailed", { error })}</div>;
   if (!payload) return <div style={S.status}>{tt("list.loading")}</div>;
   const q = query.trim().toLowerCase();
   const groups = (payload.groups ?? [])
-    .map((g: any) => ({ ...g, skills: g.skills.filter((s: any) => !q || s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q)) }))
+    .map((g: any) => ({ ...g, skills: g.skills.filter((s: any) => !q || s.name.toLowerCase().includes(q) || (s.description ?? "").toLowerCase().includes(q)) }))
     .filter((g: any) => g.skills.length > 0);
   return (
     <div>
       <input style={S.search} value={query} placeholder={tt("search.placeholder")} onChange={(e) => setQuery(e.target.value)} />
+      {sumStatus && <p style={sumStatus.busy ? S.hint : S.feedback}>{sumStatus.text}</p>}
       {groups.length === 0 && <div style={S.status}>{tt("list.empty")}</div>}
       {groups.map((g: any) => {
         const titleKey = `group.${g.key}`;
@@ -140,6 +181,7 @@ function MarketTab() {
   const [newPath, setNewPath] = React.useState("");
   const [srcMsg, setSrcMsg] = React.useState<any>(undefined);
   const [query, setQuery] = React.useState("");
+  const [sumStatus, setSumStatus] = React.useState<any>(undefined);
   const load = async (sel?: string) => {
     try {
       const next = await skillsApi.marketList(sel);
@@ -150,6 +192,27 @@ function MarketTab() {
     } catch (err: any) { setError(err?.message ?? String(err)); }
   };
   React.useEffect(() => { load(source); return undefined; }, [source]);
+  const refreshSummaries = async () => {
+    const all: any[] = data?.items ?? [];
+    const missing = all.filter((it: any) => needsSummary(it) && !it.summary);
+    if (missing.length === 0) return;
+    setSumStatus({ text: tt("summary.generating"), busy: true });
+    try {
+      const r = await skillsApi.summaryRefresh({
+        scope: "market",
+        items: missing.map((it: any) => ({ name: it.name, description: it.description ?? "", whenToUse: it.whenToUse ?? "" })),
+      });
+      const map = r?.summaries ?? {};
+      setData((prev: any) => ({
+        ...prev,
+        items: (prev?.items ?? []).map((it: any) => (map[it.name] ? { ...it, summary: map[it.name] } : it)),
+      }));
+      setSumStatus(undefined);
+    } catch (err: any) {
+      setSumStatus({ text: tt("summary.failed", { error: err?.message ?? String(err) }), busy: false });
+    }
+  };
+  React.useEffect(() => { void refreshSummaries(); return undefined; }, [data?.items]);
   const install = async (item: any) => {
     setFeedback(undefined);
     try { await skillsApi.marketInstall(item); setFeedback(tt("market.installOk", { name: item.name })); }
@@ -212,11 +275,22 @@ function MarketTab() {
         </div>
       )}
       {feedback && <p style={S.feedback}>{feedback}</p>}
+      {sumStatus && <p style={sumStatus.busy ? S.hint : S.feedback}>{sumStatus.text}</p>}
       {items.length === 0 && <div style={S.status}>{tt("market.empty")}</div>}
       {items.map((it: any) => (
         <div style={S.marketItem} key={it.name}>
           <div style={S.skillHead}><span style={S.name}>{it.name}</span>{it.author && <span style={S.badge}>{it.author}</span>}</div>
-          <p style={S.skillDesc}>{it.description}</p>
+          {it.summary && <p style={S.summary}>{it.summary}</p>}
+          {it.description && (
+            it.summary ? (
+              <details style={{ margin: "2px 0 0" }}>
+                <summary style={S.summaryToggle}>{tt("summary.original")}</summary>
+                <p style={S.skillDesc}>{it.description}</p>
+              </details>
+            ) : (
+              <p style={S.skillDesc}>{it.description}</p>
+            )
+          )}
           <div style={S.actions}><button style={S.action} onClick={() => install(it)}>{tt("market.install")}</button></div>
         </div>
       ))}

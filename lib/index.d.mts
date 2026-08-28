@@ -24,6 +24,18 @@ declare function listTrash(opts: any): Promise<any[]>;
 declare function restoreTrashEntry(root: any, entry: any): Promise<string>;
 declare function deleteTrashEntry(root: any, entry: any): Promise<string>;
 declare function emptyTrash(opts: any): Promise<number>;
+declare function hasCjk(text: any): boolean;
+/** English (or non-CJK) AND long/dense skill text → candidate for zh summary. */
+declare function needsSummary(skill: any): boolean;
+declare function hashText(text: any): string;
+declare function loadSummaryCache(dshHome: any): Promise<any>;
+declare function saveSummaryCache(dshHome: any, cache: any): Promise<void>;
+declare function summarizePrompt(items: any): string;
+declare function parseSummaryBatch(text: any): Record<string, string> | null;
+declare function pickLlmRoute(ctx: any, config: any, dshHome: any): Promise<{
+  provider: any;
+  model: any;
+} | undefined>;
 declare const name = "skills-manager";
 declare const inject: string[];
 declare function apply(ctx: any, config?: any): void;
@@ -65,6 +77,14 @@ declare const __test: {
   loadMarketSources: typeof loadMarketSources;
   saveMarketSources: typeof saveMarketSources;
   defaultMarketSources: typeof defaultMarketSources;
+  hasCjk: typeof hasCjk;
+  needsSummary: typeof needsSummary;
+  hashText: typeof hashText;
+  summarizePrompt: typeof summarizePrompt;
+  parseSummaryBatch: typeof parseSummaryBatch;
+  pickLlmRoute: typeof pickLlmRoute;
+  loadSummaryCache: typeof loadSummaryCache;
+  saveSummaryCache: typeof saveSummaryCache;
 };
 //#endregion
 export { ROUTES, __test, apply, inject, name };
