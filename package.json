@@ -1,0 +1,90 @@
+{
+  "name": "dsh-skills-manager",
+  "description": "DSH skills-manager: browse/search workspace skills, deploy/undeploy to agents, model-invocation toggle, uninstall with trash, GitHub skill market; rendered as a right-side sidebar tab.",
+  "version": "0.1.0",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "skills",
+    "skill-manager",
+    "market",
+    "agents"
+  ],
+  "type": "module",
+  "main": "lib/index.mjs",
+  "types": "lib/index.d.mts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.mts",
+      "default": "./lib/index.mjs"
+    },
+    "./client": {
+      "types": "./lib/client.d.mts",
+      "default": "./lib/client.mjs"
+    },
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "engines": {
+      "dsh": ">=0.1.1-rc.1"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-locale"
+      ],
+      "platform": "web"
+    }
+  },
+  "peerDependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
+  },
+  "dependencies": {
+    "yaml": "^2.4.2"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-client-locale": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-runtime": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-slots": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-host-webserver": "^0.1.1-rc.2",
+    "@types/node": "^22.20.0",
+    "@types/react": "~18.3.1",
+    "@types/react-dom": "^18.3.5",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tsdown": "0.22.2",
+    "typescript": "~5.7.2",
+    "vitest": "^3.0.0"
+  },
+  "files": [
+    "lib/*.mjs",
+    "lib/*.d.mts",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nauxxyg/dsh-skills-manager.git"
+  },
+  "homepage": "https://github.com/nauxxyg/dsh-skills-manager",
+  "bugs": {
+    "url": "https://github.com/nauxxyg/dsh-skills-manager/issues"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && tsdown && node scripts/wrap-client.mjs",
+    "watch": "tsdown --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run build && npm test"
+  }
+}
